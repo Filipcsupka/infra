@@ -71,6 +71,10 @@ spec:
             # Markets views are owner-only (basic auth, see src/markets/gate.ts).
             - name: MARKETS_VIEWS
               value: "on"
+            - name: ADVICE_OUTPUT
+              value: "on"
+            - name: IDEAS_PAGE
+              value: "on"
             - name: OWNER_RESEARCH_PASSWORD
               valueFrom:
                 secretKeyRef:
