@@ -6,7 +6,7 @@ metadata:
 spec:
   suspend: false
   # After detect (01:35). Reads the persisted gate through the web; an empty gate exits without a model call. Latest end 03:55 with a late start.
-  schedule: "50 1 * * 2-6"
+  schedule: "50 1 * * *"
   timeZone: Europe/Bratislava
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 300
@@ -34,7 +34,7 @@ spec:
             - name: extract
               image: ghcr.io/filipcsupka/invest-buddy-scanner:latest
               command: ["node", "/app/scanner/run-extract.mjs"]
-              args: ["--agent", "claude", "--model", "haiku", "--gate-from-db"]
+              args: ["--agent", "claude", "--model", "haiku", "--gate-from-db", "--concurrency", "3"]
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -85,7 +85,7 @@ metadata:
 spec:
   suspend: false
   # After daily's latest end (05:30). Reads the extracted gate through the web and calls the model only for changed decisions. F5 will add a separate fixed review schedule.
-  schedule: "30 5 * * 2-6"
+  schedule: "30 5 * * *"
   timeZone: Europe/Bratislava
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 300
