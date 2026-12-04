@@ -78,7 +78,7 @@ metadata:
 spec:
   suspend: false
   # After macro (04:00, latest end 04:09) and before daily (04:25).
-  schedule: "10 4 * * 2-6"
+  schedule: "10 4 * * 1-6"
   timeZone: Europe/Bratislava
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 300
@@ -103,12 +103,197 @@ spec:
           containers:
             - name: reconcile
               image: ghcr.io/filipcsupka/invest-buddy:latest
-              command: ["node", "dist/jobs/reconcile.js"]
+              command: ["node", "--input-type=module", "-e"]
+              args:
+                - |
+                  import pg from "pg";
+                  import { spawn } from "node:child_process";
+                  import { randomUUID } from "node:crypto";
+                  import { readReconciliationDates, reconciliationLease } from "./scanner/gate-db.mjs";
+                  import { lastUsTradingDay } from "./scanner/run-scan.mjs";
+
+                  export async function coordinate(dates, invoke, deadline, now = Date.now) {
+                    const completed = [], failed = [];
+                    for (const date of dates) {
+                      const remaining = deadline - now();
+                      if (remaining <= 1000) break;
+                      try { await invoke(date, remaining); completed.push(date); }
+                      catch { failed.push(date); }
+                    }
+                    return { completed, failed, pending: dates.filter((date) => !completed.includes(date)) };
+                  }
+
+                  export function pendingDateCount(selection, result) {
+                    return selection.pendingDates - result.completed.filter((date) => selection.selected.includes(date)).length + result.pending.filter((date) => !selection.selected.includes(date)).length;
+                  }
+
+                  async function main() {
+                    const started = Date.now();
+                    const current = lastUsTradingDay();
+                    const owner = randomUUID();
+                    const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 1, connectionTimeoutMillis: 5000, query_timeout: 10000 });
+                    let claimed = false;
+                    try {
+                      const lease = await reconciliationLease(pool, owner, "claim");
+                      claimed = true;
+                      const deadline = Math.min(started + 540_000, lease.deadline - 60_000);
+                      await pool.query("BEGIN READ ONLY");
+                      const selection = await readReconciliationDates(pool, current);
+                      await pool.query("COMMIT");
+                      const result = await coordinate(selection.dates, async (date) => {
+                        if (date !== current) await reconciliationLease(pool, owner, "advance", date);
+                        const remaining = deadline - Date.now();
+                        if (remaining <= 1000) throw new Error("reconciliation deadline");
+                        return new Promise((resolve, reject) => {
+                          const child = spawn(process.execPath, ["dist/jobs/reconcile.js", "--date", date], { stdio: "inherit" });
+                          const timeout = setTimeout(() => { child.kill("SIGTERM"); setTimeout(() => child.kill("SIGKILL"), 5000).unref(); }, remaining);
+                          child.once("error", (error) => { clearTimeout(timeout); reject(error); });
+                          child.once("exit", (code, signal) => { clearTimeout(timeout); if (code === 0 && !signal) resolve(); else reject(new Error("reconciliation failed")); });
+                        });
+                      }, deadline);
+                      const remaining = pendingDateCount(selection, result);
+                      console.log(JSON.stringify({ event: "reconcile_capacity", ...result, pendingDateCount: remaining, unmappedGates: selection.unmappedGates }));
+                      if (remaining || selection.unmappedGates) process.exitCode = 1;
+                    } finally {
+                      if (claimed) await reconciliationLease(pool, owner, "release").catch(() => undefined);
+                      await pool.end();
+                    }
+                  }
+
+                  await main();
               env:
+                - name: CARRY_FORWARD
+                  value: "on"
                 # Owner decision 2026-11-06: private use of EODHD data until licence is settled.
                 - name: EODHD_PRIVATE_USE
                   value: "on"
                 # Owner decision 2026-11-07: score the collect-only extended list privately (needs EODHD_PRIVATE_USE=on).
+                - name: SCORE_EXTENDED
+                  value: "on"
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: invest-buddy-secrets
+                      key: DATABASE_URL
+                - name: SEC_USER_AGENT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: invest-buddy-reconcile-config
+                      key: SEC_USER_AGENT
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+          volumes:
+            - name: tmp
+              emptyDir: {}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: invest-buddy-reconcile-sunday
+  namespace: invest
+spec:
+  suspend: false
+  schedule: "10 5 * * 0"
+  timeZone: Europe/Bratislava
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 600
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          nodeSelector:
+            kubernetes.io/hostname: k8s-worker-01
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: reconcile
+              image: ghcr.io/filipcsupka/invest-buddy:latest
+              command: ["node", "--input-type=module", "-e"]
+              args:
+                - |
+                  import pg from "pg";
+                  import { spawn } from "node:child_process";
+                  import { randomUUID } from "node:crypto";
+                  import { readReconciliationDates, reconciliationLease } from "./scanner/gate-db.mjs";
+                  import { lastUsTradingDay } from "./scanner/run-scan.mjs";
+
+                  export async function coordinate(dates, invoke, deadline, now = Date.now) {
+                    const completed = [], failed = [];
+                    for (const date of dates) {
+                      const remaining = deadline - now();
+                      if (remaining <= 1000) break;
+                      try { await invoke(date, remaining); completed.push(date); }
+                      catch { failed.push(date); }
+                    }
+                    return { completed, failed, pending: dates.filter((date) => !completed.includes(date)) };
+                  }
+
+                  export function pendingDateCount(selection, result) {
+                    return selection.pendingDates - result.completed.filter((date) => selection.selected.includes(date)).length + result.pending.filter((date) => !selection.selected.includes(date)).length;
+                  }
+
+                  async function main() {
+                    const started = Date.now();
+                    const current = lastUsTradingDay();
+                    const owner = randomUUID();
+                    const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 1, connectionTimeoutMillis: 5000, query_timeout: 10000 });
+                    let claimed = false;
+                    try {
+                      const lease = await reconciliationLease(pool, owner, "claim");
+                      claimed = true;
+                      const deadline = Math.min(started + 540_000, lease.deadline - 60_000);
+                      await pool.query("BEGIN READ ONLY");
+                      const selection = await readReconciliationDates(pool, current);
+                      await pool.query("COMMIT");
+                      const result = await coordinate(selection.dates, async (date) => {
+                        if (date !== current) await reconciliationLease(pool, owner, "advance", date);
+                        const remaining = deadline - Date.now();
+                        if (remaining <= 1000) throw new Error("reconciliation deadline");
+                        return new Promise((resolve, reject) => {
+                          const child = spawn(process.execPath, ["dist/jobs/reconcile.js", "--date", date], { stdio: "inherit" });
+                          const timeout = setTimeout(() => { child.kill("SIGTERM"); setTimeout(() => child.kill("SIGKILL"), 5000).unref(); }, remaining);
+                          child.once("error", (error) => { clearTimeout(timeout); reject(error); });
+                          child.once("exit", (code, signal) => { clearTimeout(timeout); if (code === 0 && !signal) resolve(); else reject(new Error("reconciliation failed")); });
+                        });
+                      }, deadline);
+                      const remaining = pendingDateCount(selection, result);
+                      console.log(JSON.stringify({ event: "reconcile_capacity", ...result, pendingDateCount: remaining, unmappedGates: selection.unmappedGates }));
+                      if (remaining || selection.unmappedGates) process.exitCode = 1;
+                    } finally {
+                      if (claimed) await reconciliationLease(pool, owner, "release").catch(() => undefined);
+                      await pool.end();
+                    }
+                  }
+
+                  await main();
+              env:
+                - name: CARRY_FORWARD
+                  value: "on"
+                - name: EODHD_PRIVATE_USE
+                  value: "on"
                 - name: SCORE_EXTENDED
                   value: "on"
                 - name: DATABASE_URL
@@ -176,6 +361,8 @@ spec:
               image: ghcr.io/filipcsupka/invest-buddy:latest
               command: ["node", "dist/jobs/daily.js"]
               env:
+                - name: CARRY_FORWARD
+                  value: "on"
                 - name: EODHD_PRIVATE_USE
                   value: "on"
                 # Owner decision 2026-11-07: score the collect-only extended list privately (needs EODHD_PRIVATE_USE=on).
