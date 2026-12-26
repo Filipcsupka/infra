@@ -144,6 +144,8 @@ spec:
               mountPath: /app/.next/cache
             - name: tmp
               mountPath: /tmp
+            - name: route-cache
+              mountPath: /app/.next/server/route-cache
           resources:
             requests:
               cpu: 50m
@@ -155,6 +157,8 @@ spec:
         - name: next-cache
           emptyDir: {}
         - name: tmp
+          emptyDir: {}
+        - name: route-cache
           emptyDir: {}
 ---
 apiVersion: v1

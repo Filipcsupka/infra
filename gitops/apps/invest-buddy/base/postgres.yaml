@@ -45,6 +45,12 @@ spec:
             - shared_buffers=256MB
             - -c
             - work_mem=16MB
+            - -c
+            - shared_preload_libraries=pg_stat_statements
+            - -c
+            - pg_stat_statements.track=all
+            - -c
+            - log_min_duration_statement=500
           ports:
             - containerPort: 5432
           env:
