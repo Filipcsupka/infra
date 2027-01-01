@@ -51,6 +51,8 @@ spec:
             - pg_stat_statements.track=all
             - -c
             - log_min_duration_statement=500
+            - -c
+            - log_parameter_max_length=0
           ports:
             - containerPort: 5432
           env:
